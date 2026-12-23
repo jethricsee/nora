@@ -15,7 +15,11 @@ concurrency:
 jobs:
   ipa:
     name: Unsigned IPA
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -52,5 +56,5 @@ jobs:
           ls -lh Nora-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: Nora-unsigned-ipa
+          name: Nora-unsigned-ipa-${{ matrix.runner }}
           path: Nora-unsigned.ipa
