@@ -5,7 +5,7 @@ import SwiftUI
 /// their ends match.
 ///
 /// Angles are fractions of a full turn measured clockwise from `origin`.
-struct ArcBand: Shape {
+nonisolated struct ArcBand: Shape {
     var start: Double
     var end: Double
     var thickness: CGFloat

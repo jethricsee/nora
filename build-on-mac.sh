@@ -57,12 +57,11 @@ if ! xcodebuild build \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
     >"$LOG" 2>&1; then
   echo
-  grep -E "error:" "$LOG" | sort -u | head -30 || true
+  { grep -E "^(/[^ ]+:[0-9]+:[0-9]+: )?error: " "$LOG" || grep -E "error: " "$LOG"; } | cut -c1-400 | sort -u | head -30 || true
   if grep -qE "is not installed" "$LOG"; then
     stop "Xcode is missing its iOS part. In Xcode, open Settings > Components, install iOS, then run this again."
   fi
-  tail -15 "$LOG"
-  stop "The app didn't build. Send everything from 'Building the app' down."
+  stop "The app didn't build. Send the error lines above."
 fi
 
 say "Packaging"
