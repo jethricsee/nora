@@ -1,8 +1,6 @@
 name: Direct pairing IPA
 
 on:
-  push:
-    branches: [direct-pairing]
   workflow_dispatch:
 
 permissions:

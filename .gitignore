@@ -15,3 +15,8 @@ key.hex
 desktop/relay/__pycache__/
 **/target/
 .claude/worktrees/
+
+# build-on-mac.sh
+/.tools/
+/build/
+/ipa/
