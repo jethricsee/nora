@@ -120,7 +120,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     step("1", "Factory-reset the ring. It will stop syncing with other apps.")
                     step("2", "Put it on, or on its charger, next to your iPhone.")
-                    step("3", "Tap Pair and confirm in the sheet that appears.")
+                    step("3", "Tap Pair, then allow Bluetooth and pairing when iOS asks.")
                 }
                 status
                 primary(working ? "Pairing…" : "Pair", disabled: working) { Task { await runPair(key: nil) } }
@@ -170,7 +170,7 @@ struct OnboardingView: View {
         defer { working = false }
         RingTrace.record("Onboarding Connect tapped")
         do {
-            // AccessorySetupKit first: it lets iOS bring the link back after a swipe-away.
+            // Direct Bluetooth search for the ring (no system accessory picker).
             let peripheralID = try await model.accessories.register(
                 knownPeripheral: nil, name: "Oura \(model.shape.name)"
             )

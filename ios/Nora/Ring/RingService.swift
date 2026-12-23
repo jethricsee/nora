@@ -38,28 +38,66 @@ final class RingService {
         let meter = SyncMeter.shared
         if existingKey != nil { meter.begin() }
         do {
+            guard let key = existingKey else { return try await installNewKey(peripheralID: peripheralID) }
             return try await withSession(peripheralID: peripheralID, preferFreshAdvertisement: true) { session in
-                if let key = existingKey {
-                    // A key from the official app: prove it authenticates by syncing —
-                    // which also pulls the ring's whole history in one go.
-                    _ = try await session.sync(dbPath: Self.databaseURL.path, keyHex: key,
-                                               progress: ProgressBridge { [weak self] stage, _, events in
-                                                   guard let self, self.activity != .idle else { return }
-                                                   meter.report(stage: stage, events: events)
-                                                   self.activity = .syncing(Self.describe(stage: stage, events: events))
-                                               })
-                    try Keychain.saveKey(key)
-                    UserDefaults.standard.set(Date.now, forKey: "ring.lastSync")
-                    meter.building()
-                    return "Ring"
-                }
-                let report = try await session.pair(existingKeyHex: nil)
-                try Keychain.saveKey(report.keyHex)
-                return report.serial
+                // A key from the official app: prove it authenticates by syncing —
+                // which also pulls the ring's whole history in one go.
+                _ = try await session.sync(dbPath: Self.databaseURL.path, keyHex: key,
+                                           progress: ProgressBridge { [weak self] stage, _, events in
+                                               guard let self, self.activity != .idle else { return }
+                                               meter.report(stage: stage, events: events)
+                                               self.activity = .syncing(Self.describe(stage: stage, events: events))
+                                           })
+                try Keychain.saveKey(key)
+                UserDefaults.standard.set(Date.now, forKey: "ring.lastSync")
+                meter.building()
+                return "Ring"
             }
         } catch {
             meter.end()
             throw error
+        }
+    }
+
+    /// Installs a new key on a factory-reset ring. The key is stored first, and the
+    /// same key is used for every retry: a ring can take the key and then drop the
+    /// link (iOS's Bluetooth pairing prompt can also outlast the first attempt), and
+    /// the retry then only has to prove that the key works.
+    private func installNewKey(peripheralID: UUID) async throws -> String {
+        let earlier = Keychain.loadPendingKey()
+        let key = try earlier ?? Keychain.makePendingKey()
+        let attempts = 3
+        var attempt = 1
+        while true {
+            let ringMayHoldKey = attempt > 1 || earlier != nil
+            do {
+                let serial = try await withSession(peripheralID: peripheralID,
+                                                   preferFreshAdvertisement: attempt == 1) { session in
+                    do {
+                        return try await session.pair(existingKeyHex: key).serial
+                    } catch let pairError {
+                        RingTrace.record("Pair attempt failed: \(RingTrace.detail(pairError))")
+                        guard ringMayHoldKey else { throw pairError }
+                        do {
+                            _ = try await session.sync(dbPath: Self.databaseURL.path, keyHex: key,
+                                                       progress: ProgressBridge { _, _, _ in })
+                        } catch {
+                            throw pairError
+                        }
+                        return "Ring"
+                    }
+                }
+                try Keychain.saveKey(key)
+                Keychain.deletePendingKey()
+                RingTrace.record("Direct pairing finished attempt=\(attempt)")
+                return serial
+            } catch {
+                if error is CancellationError || attempt == attempts { throw error }
+                if case RingLinkError.bluetoothUnavailable = error { throw error }
+                RingTrace.record("Direct pairing retry after attempt \(attempt): \(RingTrace.detail(error))")
+                attempt += 1
+                try await Task.sleep(for: .seconds(2))
+            }
         }
     }
 

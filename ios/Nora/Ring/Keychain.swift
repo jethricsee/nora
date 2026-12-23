@@ -45,6 +45,46 @@ enum Keychain {
         ] as CFDictionary)
     }
 
+    // MARK: Pending key
+
+    /// A new key is stored here BEFORE it is sent to the ring. The ring never reveals
+    /// its key, so losing the link mid-install must not lose the only copy.
+    private static let pendingAccount = "auth-key-pending"
+
+    private static var pendingQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: pendingAccount,
+        ]
+    }
+
+    static func loadPendingKey() -> String? {
+        var query = pendingQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8).flatMap(normalize)
+    }
+
+    static func makePendingKey() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let random = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard random == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(random)) }
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        SecItemDelete(pendingQuery as CFDictionary)
+        var add = pendingQuery
+        add[kSecValueData as String] = Data(hex.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        return hex
+    }
+
+    static func deletePendingKey() { SecItemDelete(pendingQuery as CFDictionary) }
+
     /// Accepts "00112233…", with or without spaces/colons; returns 32 lowercase hex chars.
     static func normalize(_ input: String) -> String? {
         let hex = input.lowercased().filter { "0123456789abcdef".contains($0) }
