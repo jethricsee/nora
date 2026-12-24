@@ -1,6 +1,7 @@
 import NoraCore
 import UIKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Settings. One screen and a bit: the ring up top, then a few short groups of
 /// identical rows. Explanations live in the detail screens, not here.
@@ -245,7 +246,18 @@ struct RingView: View {
 
     private var dataSection: some View {
         Section {
+            if HealthSleep.isAvailable {
+                Toggle(isOn: sleepToHealth) {
+                    SettingsRow(icon: "bed.double", title: "Sleep to Apple Health",
+                                caption: HealthSleep.shared.caption)
+                }
+                .tint(Palette.good)
+                .disabled(HealthSleep.shared.status == .sending)
+            }
             dataButton("square.and.arrow.up", "Export data", caption: "A copy of your ring history", action: .backup)
+            Button { copyRingKey() } label: {
+                SettingsRow(icon: "key", title: "Copy ring key", caption: "To pair again without a reset")
+            }
         } header: {
             Text("Data")
         } footer: {
@@ -254,6 +266,32 @@ struct RingView: View {
                  : "Stored on this iPhone. Also shared with your desktop. Nora never uploads your health data.")
         }
         .listRowBackground(Palette.surface)
+    }
+
+    private var sleepToHealth: Binding<Bool> {
+        Binding(get: { HealthSleep.shared.isEnabled }, set: { on in
+            if on {
+                let nights = model.snapshot?.days.compactMap(\.night) ?? []
+                Task { await HealthSleep.shared.turnOn(nights: nights) }
+            } else {
+                HealthSleep.shared.turnOff()
+            }
+        })
+    }
+
+    /// The ring never gives its key back, so a copy is the only way to pair again
+    /// without a factory reset if this install is lost. Never leaves this iPhone's
+    /// clipboard, and is cleared from it after five minutes.
+    private func copyRingKey() {
+        guard let key = Keychain.loadKey() else {
+            dataResult = DataResult(title: "No ring key", message: "Pair your ring first.")
+            return
+        }
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: key]],
+                                      options: [.localOnly: true, .expirationDate: Date.now.addingTimeInterval(300)])
+        dataResult = DataResult(
+            title: "Ring key copied",
+            message: "Paste it somewhere private, like the Passwords app, within 5 minutes. To pair again later, choose \u{201C}Use a key\u{201D} when Nora starts. Don't share it.")
     }
 
     private var developerSection: some View {

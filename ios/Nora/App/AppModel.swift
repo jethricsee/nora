@@ -271,6 +271,8 @@ final class AppModel {
                 hasRingSnapshot = true
                 firstDataArrived()
                 Task.detached(priority: .utility) { SnapshotCache.save(fresh) }
+                // Health gets nights that are new or changed, when that's switched on.
+                Task { await HealthSleep.shared.send(fresh.days.compactMap(\.night)) }
                 // Uploads only when the history actually changed.
                 Task { await RelayPublisher.shared.offerHistory(summary: built.summary, hourlyHR: built.hourly, days: fresh.days) }
             }

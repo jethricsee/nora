@@ -28,6 +28,8 @@
 	<string>With Always access, Nora can pin your ring's last-seen location even when the connection drops in the background.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Nora uses Bluetooth to sync sleep, activity, and live heart rate from your ring.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>Nora adds the hours you slept to Health after each sync, if you turn that on.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Nora reads your step count from Health. Your ring can't count steps, so Nora uses your iPhone and Apple Watch steps for the hours you carried them.</string>
 	<key>NSCameraUsageDescription</key>

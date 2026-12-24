@@ -1,0 +1,216 @@
+import Foundation
+import HealthKit
+import Observation
+
+/// Sends each night to the Health app: time in bed, asleep and awake.
+///
+/// Sleep stages are left out on purpose. A Ring 4 doesn't send its own, and Nora's
+/// estimate of deep sleep is too rough to store as a health record; the asleep total
+/// is what Health adds up. A night Nora later revises replaces its earlier version,
+/// so nothing is counted twice.
+@Observable
+final class HealthSleep {
+    static let shared = HealthSleep()
+
+    enum Status: Equatable {
+        case off, sending, waiting, denied
+        case sent(asleep: TimeInterval, wake: Date)
+        case failed(String)
+    }
+
+    private(set) var isEnabled = UserDefaults.standard.bool(forKey: HealthSleep.enabledKey)
+    private(set) var status: Status = .off
+
+    private static let enabledKey = "health.sleepEnabled"
+    /// Night id → fingerprint of what was last written for it.
+    private static let writtenKey = "health.sleepWritten"
+    private static let keptNights = 90
+
+    private var sending = false
+    private var queued: [SleepNight]?
+
+    static var isAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
+
+    private init() {
+        if isEnabled { status = .waiting }
+    }
+
+    var caption: String {
+        switch status {
+        case .off: "Hours slept, after each sync"
+        case .sending: "Sending…"
+        case .waiting: "On. Sends after your next sync"
+        case .denied: "Not allowed. Turn on Nora in the Health app"
+        case .sent(let asleep, let wake):
+            "Sent \(Format.duration(asleep)) for \(wake.formatted(.dateTime.month(.abbreviated).day()))"
+        case .failed(let reason): reason
+        }
+    }
+
+    /// Asks for permission, then sends every finished night Nora has.
+    func turnOn(nights: [SleepNight]) async {
+        guard Self.isAvailable else { return }
+        status = .sending
+        do {
+            try await HealthSleepWriter.requestAccess()
+        } catch {
+            RingTrace.record("Health sleep authorization failed error=\(RingTrace.error(error))")
+            setEnabled(false)
+            status = .failed("This copy of Nora can't use Apple Health")
+            return
+        }
+        guard HealthSleepWriter.isAllowed else {
+            setEnabled(false)
+            status = .denied
+            return
+        }
+        setEnabled(true)
+        status = .waiting
+        await send(nights)
+    }
+
+    /// Stops sending. Nights already in Health stay there.
+    func turnOff() {
+        setEnabled(false)
+        queued = nil
+        status = .off
+    }
+
+    /// Sends nights that are new or changed. Called after every sync.
+    func send(_ nights: [SleepNight]) async {
+        guard isEnabled, Self.isAvailable else { return }
+        guard !sending else {
+            queued = nights
+            return
+        }
+        sending = true
+        defer { sending = false }
+        var next: [SleepNight]? = nights
+        while let batch = next, isEnabled {
+            queued = nil
+            await write(batch)
+            next = queued
+        }
+    }
+
+    private func write(_ nights: [SleepNight]) async {
+        guard HealthSleepWriter.isAllowed else {
+            status = .denied
+            return
+        }
+        var written = UserDefaults.standard.dictionary(forKey: Self.writtenKey) as? [String: String] ?? [:]
+        let entries = nights.compactMap(HealthSleepEntry.init).sorted { $0.start < $1.start }
+        let pending = entries.filter { written[$0.id] != $0.fingerprint }
+        for entry in pending {
+            guard isEnabled else { return }
+            status = .sending
+            do {
+                try await HealthSleepWriter.replace(entry)
+            } catch {
+                // Health is locked while the iPhone is: the next sync tries again.
+                RingTrace.record("Health sleep write failed error=\(RingTrace.error(error))")
+                status = .failed("Couldn't send. Nora tries again after the next sync")
+                return
+            }
+            written[entry.id] = entry.fingerprint
+            let kept = written.sorted { $0.key > $1.key }.prefix(Self.keptNights)
+            written = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+            UserDefaults.standard.set(written, forKey: Self.writtenKey)
+        }
+        guard isEnabled else { return }
+        if let latest = entries.last {
+            status = .sent(asleep: latest.asleep, wake: latest.end)
+        } else {
+            status = .waiting
+        }
+        if !pending.isEmpty { RingTrace.record("Health sleep nights sent=\(pending.count)") }
+    }
+
+    private func setEnabled(_ on: Bool) {
+        isEnabled = on
+        UserDefaults.standard.set(on, forKey: Self.enabledKey)
+    }
+}
+
+/// One night as Health stores it: the bed window, split into asleep and awake runs.
+nonisolated struct HealthSleepEntry: Sendable, Equatable {
+    struct Run: Sendable, Equatable {
+        let asleep: Bool
+        let start: Date
+        var end: Date
+    }
+
+    let id: String
+    let start: Date
+    let end: Date
+    let runs: [Run]
+
+    /// Nil unless the whole night is staged, so a partial night never reads as short.
+    init?(_ night: SleepNight) {
+        guard night.hasCompleteStaging, night.end > night.start,
+              night.end <= Date.now.addingTimeInterval(60) else { return nil }
+        var runs: [Run] = []
+        for segment in night.segments where segment.end > segment.start {
+            let asleep = segment.stage != .awake
+            if let last = runs.last, last.asleep == asleep, abs(segment.start.timeIntervalSince(last.end)) <= 1 {
+                runs[runs.count - 1].end = segment.end
+            } else {
+                runs.append(Run(asleep: asleep, start: segment.start, end: segment.end))
+            }
+        }
+        guard runs.contains(where: \.asleep) else { return nil }
+        id = night.id
+        start = night.start
+        end = night.end
+        self.runs = runs
+    }
+
+    var asleep: TimeInterval {
+        runs.filter(\.asleep).reduce(0) { $0 + $1.end.timeIntervalSince($1.start) }
+    }
+
+    /// Changes whenever anything that would be written changes.
+    var fingerprint: String {
+        let parts = runs.map { "\($0.asleep ? "s" : "w")\(Int($0.start.timeIntervalSince1970))-\(Int($0.end.timeIntervalSince1970))" }
+        return "\(Int(start.timeIntervalSince1970))-\(Int(end.timeIntervalSince1970))|" + parts.joined(separator: ",")
+    }
+}
+
+/// The HealthKit calls. Everything HealthKit is created and used inside one function,
+/// so nothing crosses between threads.
+nonisolated enum HealthSleepWriter {
+    static var isAllowed: Bool {
+        HKHealthStore().authorizationStatus(for: HKCategoryType(.sleepAnalysis)) == .sharingAuthorized
+    }
+
+    static func requestAccess() async throws {
+        let share: Set<HKSampleType> = [HKCategoryType(.sleepAnalysis)]
+        try await HKHealthStore().requestAuthorization(toShare: share, read: [])
+    }
+
+    /// Removes what Nora wrote for this window, then writes the night. Only Nora's own
+    /// entries can match: other apps' and the Apple Watch's sleep is never touched.
+    static func replace(_ entry: HealthSleepEntry) async throws {
+        let store = HKHealthStore()
+        let type = HKCategoryType(.sleepAnalysis)
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(from: HKSource.default()),
+            HKQuery.predicateForSamples(withStart: entry.start, end: entry.end, options: []),
+        ])
+        do {
+            _ = try await store.deleteObjects(of: type, predicate: predicate)
+        } catch let error as HKError where error.code == .errorNoData {
+            // Nothing of ours there yet.
+        }
+
+        let metadata: [String: Any] = [HKMetadataKeyTimeZone: TimeZone.current.identifier]
+        func sample(_ value: HKCategoryValueSleepAnalysis, _ start: Date, _ end: Date) -> HKCategorySample {
+            HKCategorySample(type: type, value: value.rawValue, start: start, end: end, metadata: metadata)
+        }
+        var samples: [HKObject] = [sample(.inBed, entry.start, entry.end)]
+        for run in entry.runs {
+            samples.append(sample(run.asleep ? .asleepUnspecified : .awake, run.start, run.end))
+        }
+        try await store.save(samples)
+    }
+}
