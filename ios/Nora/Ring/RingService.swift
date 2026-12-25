@@ -172,6 +172,8 @@ final class RingService {
         Keychain.deleteKey()
         Self.peripheralID = nil
         try? FileManager.default.removeItem(at: Self.databaseURL)
+        // The core keeps finished nights' stages beside the database.
+        try? FileManager.default.removeItem(at: Self.databaseURL.deletingPathExtension().appendingPathExtension("stages.json"))
         UserDefaults.standard.removeObject(forKey: "ring.lastSync")
     }
 

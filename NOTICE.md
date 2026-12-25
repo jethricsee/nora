@@ -10,6 +10,8 @@ Nora's ring core (`core/`) vendors and extends MIT-licensed code from two projec
 
 Local changes to vendored crates are kept minimal and listed here:
 
+- `oura-analysis`: `sleepstaging`, `sleep_classifier`, `ibi_correction` and
+  `data/sleep_stage_gbt.bin` come from open_oura rev `ef5d6c3`, without `vendor_forest`.
 - `oura-link`: `parse_live_hr_frame` and `parse_acm_frame` made `pub` (used by
   `nora-core::live`).
 - Git dependencies rewritten to workspace path dependencies.

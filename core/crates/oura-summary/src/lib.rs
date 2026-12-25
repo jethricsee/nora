@@ -13,6 +13,7 @@
 //! `docs/clients-web-and-ios.md`.
 
 pub mod hourly_hr;
+mod model_stages;
 pub mod research_export;
 pub mod ring_time;
 mod sleep_live;
@@ -613,6 +614,10 @@ struct Night {
     /// amplitude)]). Breathing modulates both, which gives a respiratory rate
     /// when the ring reports none of its own.
     ppg_beats: Vec<(i64, Vec<(f64, f64)>)>,
+    /// `sleep_acm_period` and `sleep_temp_event` packets as the ring sent them: with
+    /// `ppg_beats`, the input of the stage classifier (see `model_stages`).
+    acm_packets: Vec<(i64, [f32; 6])>,
+    temp_packets: Vec<(i64, Vec<f32>)>,
     // hr/hrv above were rebuilt from the beat stream (the ring logged no nightly
     // HRV records, e.g. because live mode kept it out of its night pipeline).
     beat_derived: bool,
@@ -1889,11 +1894,12 @@ fn normalize_bed_periods(
                 - unix_s_at(previous.end_ds, previous.captured_unix);
             let same_epoch =
                 (wall_gap_s - raw_gap_ds as f64 / 10.0).abs() <= EPOCH_ALIGNMENT_SLACK_S;
+            // However much they overlap: a ring that shifts a night's start by half a
+            // minute while it is still recording logs two windows for the same night,
+            // and keeping both would split the night's data between them.
             if same_epoch
                 && raw_gap_ds <= MAX_BED_BREAK_DS
                 && wall_gap_s <= MAX_BED_BREAK_DS as f64 / 10.0
-                && raw_gap_ds >= -MAX_SLEEP_SIGNAL_EXTENSION_DS
-                && wall_gap_s >= -(MAX_SLEEP_SIGNAL_EXTENSION_DS as f64 / 10.0)
                 && !awake_throughout(previous.end_ds, period.start_ds)
             {
                 previous.end_ds = previous.end_ds.max(period.end_ds);
@@ -2780,7 +2786,20 @@ fn build_summary_from_store(
                     }
                 }
             }
+            "sleep_acm_period" => {
+                if let Some(a) = v["acm_mad"].as_array().filter(|a| a.len() >= 6) {
+                    let mut packet = [0f32; 6];
+                    for (cell, x) in packet.iter_mut().zip(a) {
+                        *cell = x.as_f64().unwrap_or(0.0) as f32;
+                    }
+                    nights[idx].acm_packets.push((*ds, packet));
+                }
+            }
             "sleep_temp_event" => {
+                if let Some(a) = v["temps_c"].as_array().filter(|a| !a.is_empty()) {
+                    let packet = a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
+                    nights[idx].temp_packets.push((*ds, packet));
+                }
                 // Only the dedicated nocturnal stream is calibrated as skin
                 // temperature. Generic `temp_event` contains several device/ambient
                 // channels; mixing it here creates a false plunge when sleep mode ends.
@@ -2916,6 +2935,7 @@ fn build_summary_from_store(
     // phone-side stager: without this, such a night has an in-bed window but no
     // stages, so "asleep" reads 0. Stage it from the night's own HR / HRV / motion
     // instead, and fill any unknown epochs of a partial ring hypnogram the same way.
+    let mut stage_cache = model_stages::Cache::open(db);
     for nt in &nights {
         // Nightly HR averages (0x5d) when the ring logged them; otherwise the in-bed
         // pulse packets, binned to 5 minutes (a late or daytime sleep often has only
@@ -2948,6 +2968,15 @@ fn build_summary_from_store(
         if estimated.is_empty() {
             continue;
         }
+        let improved = model_stages::improve(&estimated, &model_stages::NightSignals {
+            start_ds: nt.start_ds,
+            end_ds: nt.end_ds,
+            start_unix_s: unix_s_at(nt.start_ds, nt.captured_unix),
+            beats: &nt.ppg_beats,
+            motion: &nt.acm_packets,
+            temperature: &nt.temp_packets,
+        }, &mut stage_cache);
+        let estimated = improved.unwrap_or(estimated);
         if existing.is_empty() || known == 0 {
             hyps.insert(key, signal_hypnogram(nt.start_ds, nt.end_ds, nt.captured_unix, estimated));
         } else if let Some(h) = hyps.get_mut(&key) {
@@ -2961,6 +2990,10 @@ fn build_summary_from_store(
                 .collect();
             h["stages"] = json!(filled);
         }
+    }
+
+    if migrate {
+        stage_cache.save();
     }
 
     nights.sort_by(|a, b| {
@@ -4330,6 +4363,29 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].end_ds, support_end);
         assert_eq!(got[0].raw_end_ds, bed_end);
+    }
+
+    #[test]
+    fn a_window_logged_again_with_a_shifted_start_stays_one_night() {
+        // A Ring 4 can move the start by 30 s in one of its interim windows. That used to
+        // split the night in two windows that shared its data.
+        let bed = |start_ds, end_ds, captured_unix| BedPeriod {
+            start_ds,
+            end_ds,
+            raw_start_ds: start_ds,
+            raw_end_ds: end_ds,
+            captured_unix,
+            staged: false,
+        };
+        let beds = normalize_bed_periods(
+            vec![bed(100_000, 388_000, 2), bed(100_300, 150_000, 1)],
+            &[],
+            &[],
+            &[],
+            |ds, _| ds as f64 / 10.0,
+        );
+        assert_eq!(beds.len(), 1);
+        assert_eq!((beds[0].start_ds, beds[0].end_ds), (100_000, 388_000));
     }
 
     #[test]

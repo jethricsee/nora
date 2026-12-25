@@ -9,8 +9,11 @@
 
 pub mod baseline;
 pub mod hrv;
+pub mod ibi_correction;
 pub mod metabolic;
 pub mod sleep;
+pub mod sleep_classifier;
 pub mod sleep_debt;
+pub mod sleepstaging;
 pub mod spo2;
 pub mod temperature;
