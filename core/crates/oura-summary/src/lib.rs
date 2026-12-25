@@ -14,6 +14,7 @@
 
 pub mod hourly_hr;
 mod model_stages;
+mod pulse_net;
 pub mod research_export;
 pub mod ring_time;
 mod sleep_live;
@@ -2968,7 +2969,7 @@ fn build_summary_from_store(
         if estimated.is_empty() {
             continue;
         }
-        let improved = model_stages::improve(&estimated, &model_stages::NightSignals {
+        let improved = model_stages::stages(estimated.len(), &model_stages::NightSignals {
             start_ds: nt.start_ds,
             end_ds: nt.end_ds,
             start_unix_s: unix_s_at(nt.start_ds, nt.captured_unix),
@@ -2976,9 +2977,12 @@ fn build_summary_from_store(
             motion: &nt.acm_packets,
             temperature: &nt.temp_packets,
         }, &mut stage_cache);
+        let trained = improved.is_some();
         let estimated = improved.unwrap_or(estimated);
         if existing.is_empty() || known == 0 {
-            hyps.insert(key, signal_hypnogram(nt.start_ds, nt.end_ds, nt.captured_unix, estimated));
+            let mut hypnogram = signal_hypnogram(nt.start_ds, nt.end_ds, nt.captured_unix, estimated);
+            hypnogram["trained"] = json!(trained);
+            hyps.insert(key, hypnogram);
         } else if let Some(h) = hyps.get_mut(&key) {
             // Keep every epoch the ring scored; only fill the unknowns.
             let filled: Vec<i64> = existing
@@ -3052,7 +3056,10 @@ fn build_summary_from_store(
         } else {
             smooth_stages(&raw_stages, 5)
         };
+        // The trained models find deep sleep themselves; a nap may truly have none.
+        let trained = hyp.is_some_and(|h| h["trained"] == true);
         if !oura_stages
+            && !trained
             && !full_stages.is_empty()
             && !full_stages.contains(&1)
             && hyp.and_then(|h| h["deep_pct"].as_f64()).unwrap_or(0.0) == 0.0
