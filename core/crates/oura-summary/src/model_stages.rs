@@ -22,7 +22,7 @@ const MIN_BEAT_COVERAGE: f64 = 0.6;
 const UNKNOWN_PROFILE: [f32; 3] = [30.0, -1.0, -1.0];
 
 /// Raise when the classifier or its inputs change, so remembered nights are redone.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// The models' result per night, kept beside the database: a finished night never
 /// changes, and classifying months of them on every sync would be slow. Keyed by the
@@ -122,9 +122,9 @@ fn run(epochs: usize, night: &NightSignals) -> Option<Vec<i64>> {
     if beats.iter().map(|b| i64::from(b.1)).sum::<i64>() < (length_ms as f64 * MIN_BEAT_COVERAGE) as i64 {
         return None;
     }
+    let (joined_times, _) = correct_beats(&night.joined_beats(start_ms, start_ms + length_ms));
+    let pulse = pulse_net::stage(&beat_seconds(&joined_times, start_ms), epochs);
     let (beat_times, beat_values) = correct_beats(&beats);
-    let seconds = beat_seconds(&beat_times, start_ms);
-    let pulse = pulse_net::stage(&seconds, epochs);
     let ring = classify(epochs, night, start_ms, &beat_times, &beat_values);
     let stages = average(epochs, ring.as_deref(), pulse.as_deref())?;
     stages.iter().any(|s| *s != 4).then_some(stages)
@@ -176,6 +176,54 @@ impl NightSignals<'_> {
                     beats.push((t as u64, ibi.clamp(0.0, 65_535.0) as u16, amplitude.clamp(0.0, 65_535.0) as u16));
                 }
                 t += ibi as i64;
+            }
+        }
+        beats
+    }
+}
+
+/// Packets on either side whose stamps decide where a packet belongs, about 90 s each way.
+const STAMP_REACH: usize = 15;
+/// The joined beats move to follow the stamps once they are this far off: a real hole.
+const MAX_STAMP_DRIFT_MS: i64 = 1_500;
+
+impl NightSignals<'_> {
+    /// The night's beats laid end to end, as [`NightSignals::beats`] returns them.
+    ///
+    /// A Ring 4 sends beats in packets of six that follow each other without a gap, but
+    /// stamps them up to five seconds early or late. Placed by their own stamps the packets
+    /// overlap and leave holes, which a model of the heart's rhythm reads as being awake.
+    fn joined_beats(&self, start_ms: i64, end_ms: i64) -> Vec<(u64, u16, u16)> {
+        let mut packets: Vec<&(i64, Vec<(f64, f64)>)> = self.beats.iter().filter(|p| !p.1.is_empty()).collect();
+        packets.sort_by_key(|p| p.0);
+        // How far each stamp is from the end of all beats so far.
+        let mut length = 0;
+        let offsets: Vec<i64> = packets
+            .iter()
+            .map(|(ds, packet)| {
+                length += packet.iter().map(|b| b.0 as i64).sum::<i64>();
+                start_ms + (ds - self.start_ds) * 100 - length
+            })
+            .collect();
+        let mut beats: Vec<(u64, u16, u16)> = Vec::new();
+        let (mut offset, mut length, mut free) = (None::<i64>, 0, i64::MIN);
+        for (i, (_, packet)) in packets.iter().enumerate() {
+            let mut near = offsets[i.saturating_sub(STAMP_REACH)..(i + STAMP_REACH + 1).min(offsets.len())].to_vec();
+            near.sort_unstable();
+            let middle = near[near.len() / 2];
+            let shift = match offset {
+                Some(o) if (middle - o).abs() <= MAX_STAMP_DRIFT_MS => o,
+                _ => middle,
+            };
+            offset = Some(shift);
+            for &(ibi, amplitude) in packet {
+                let (t, step) = (shift + length, ibi as i64);
+                length += step;
+                // After a step back, beats that would land on earlier ones are left out.
+                if t + 200 >= free && (start_ms..=end_ms).contains(&t) {
+                    beats.push((t as u64, ibi.clamp(0.0, 65_535.0) as u16, amplitude.clamp(0.0, 65_535.0) as u16));
+                    free = t + step;
+                }
             }
         }
         beats
@@ -270,6 +318,27 @@ mod tests {
     #[test]
     fn beats_are_ordered_and_doubles_dropped() {
         assert_eq!(beat_seconds(&[3_000, 1_000, 1_050, 2_000], 0), vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn packets_with_wrong_stamps_are_joined_and_real_holes_stay() {
+        // Beats every second in packets of six. Stamps drift by up to 5 s, and no beats
+        // arrive for a minute after packet 60.
+        let packets: Vec<(i64, Vec<(f64, f64)>)> = (0..120)
+            .map(|i| {
+                let end_s = (i + 1) * 6 + if i >= 60 { 60 } else { 0 };
+                (end_s * 10 + [0, 8, 16, 24, -26, -18, -9][i as usize % 7], vec![(1_000.0, 100.0); 6])
+            })
+            .collect();
+        let night = NightSignals {
+            start_ds: 0, end_ds: 9_000, start_unix_s: 1.76e9, beats: &packets, motion: &[], temperature: &[],
+        };
+        let start = 1_760_000_000_000;
+        let times: Vec<i64> = night.joined_beats(start, start + 900_000).iter().map(|b| b.0 as i64 - start).collect();
+        let gaps: Vec<i64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(times.len() > 700, "{}", times.len());
+        assert!(gaps.iter().filter(|g| **g != 1_000).count() <= 3, "{gaps:?}");
+        assert!(gaps.iter().any(|g| (55_000..=66_000).contains(g)), "the hole is kept");
     }
 
     #[test]

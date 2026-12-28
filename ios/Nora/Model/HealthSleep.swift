@@ -3,12 +3,10 @@ import HealthKit
 import Observation
 import UIKit
 
-/// Sends each night to the Health app: time in bed, asleep and awake.
+/// Sends each night to the Health app: time in bed, awake, and asleep by stage.
 ///
-/// Sleep stages are left out on purpose. A Ring 4 doesn't send its own, and Nora's
-/// estimate of deep sleep is too rough to store as a health record; the asleep total
-/// is what Health adds up. A night Nora later revises replaces its earlier version,
-/// so nothing is counted twice.
+/// Stages are Nora's estimate, like every tracker's without brain waves. A night Nora
+/// later revises replaces its earlier version, so nothing is counted twice.
 ///
 /// Health is closed while the iPhone is locked: a night can still be added, but not
 /// replaced. A night first seen then is added and marked, and everything else waits for
@@ -168,12 +166,13 @@ final class HealthSleep {
     }
 }
 
-/// One night as Health stores it: the bed window, split into asleep and awake runs.
+/// One night as Health stores it: the bed window, split into runs of one stage each.
 nonisolated struct HealthSleepEntry: Sendable, Equatable {
     struct Run: Sendable, Equatable {
-        let asleep: Bool
+        let stage: SleepStage
         let start: Date
         var end: Date
+        var asleep: Bool { stage != .awake }
     }
 
     let id: String
@@ -187,11 +186,10 @@ nonisolated struct HealthSleepEntry: Sendable, Equatable {
               night.end <= Date.now.addingTimeInterval(60) else { return nil }
         var runs: [Run] = []
         for segment in night.segments where segment.end > segment.start {
-            let asleep = segment.stage != .awake
-            if let last = runs.last, last.asleep == asleep, abs(segment.start.timeIntervalSince(last.end)) <= 1 {
+            if let last = runs.last, last.stage == segment.stage, abs(segment.start.timeIntervalSince(last.end)) <= 1 {
                 runs[runs.count - 1].end = segment.end
             } else {
-                runs.append(Run(asleep: asleep, start: segment.start, end: segment.end))
+                runs.append(Run(stage: segment.stage, start: segment.start, end: segment.end))
             }
         }
         guard runs.contains(where: \.asleep) else { return nil }
@@ -207,7 +205,7 @@ nonisolated struct HealthSleepEntry: Sendable, Equatable {
 
     /// Changes whenever anything that would be written changes.
     var fingerprint: String {
-        let parts = runs.map { "\($0.asleep ? "s" : "w")\(Int($0.start.timeIntervalSince1970))-\(Int($0.end.timeIntervalSince1970))" }
+        let parts = runs.map { "\($0.stage.rawValue):\(Int($0.start.timeIntervalSince1970))-\(Int($0.end.timeIntervalSince1970))" }
         return "\(Int(start.timeIntervalSince1970))-\(Int(end.timeIntervalSince1970))|" + parts.joined(separator: ",")
     }
 }
@@ -252,7 +250,13 @@ nonisolated enum HealthSleepWriter {
         }
         var samples: [HKObject] = [sample(.inBed, entry.start, entry.end)]
         for run in entry.runs {
-            samples.append(sample(run.asleep ? .asleepUnspecified : .awake, run.start, run.end))
+            let value: HKCategoryValueSleepAnalysis = switch run.stage {
+            case .awake: .awake
+            case .rem: .asleepREM
+            case .light: .asleepCore
+            case .deep: .asleepDeep
+            }
+            samples.append(sample(value, run.start, run.end))
         }
         try await store.save(samples)
     }
