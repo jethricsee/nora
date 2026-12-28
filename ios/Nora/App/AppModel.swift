@@ -272,7 +272,9 @@ final class AppModel {
                 firstDataArrived()
                 Task.detached(priority: .utility) { SnapshotCache.save(fresh) }
                 // Health gets nights that are new or changed, when that's switched on.
-                Task { await HealthSleep.shared.send(fresh.days.compactMap(\.night)) }
+                let health = Task { await HealthSleep.shared.send(fresh.days.compactMap(\.night)) }
+                // In the background iOS suspends Nora as soon as this work ends, so wait.
+                if UIApplication.shared.applicationState != .active { await health.value }
                 // Uploads only when the history actually changed.
                 Task { await RelayPublisher.shared.offerHistory(summary: built.summary, hourlyHR: built.hourly, days: fresh.days) }
             }
@@ -388,10 +390,17 @@ final class AppModel {
         connection.setForeground(true)
         applyLinkMode()
         live.refreshSignalState()
+        sendWaitingNights()
         let reusedLink = connection.isConnected
         let queuedRefresh = connection.requestForegroundSync()
         ensureRingConnection()
         RingTrace.record("Foreground ring reusedLink=\(reusedLink) queuedRefresh=\(queuedRefresh)")
+    }
+
+    /// Nights Health couldn't take while the iPhone was locked go out without a new sync.
+    private func sendWaitingNights() {
+        let nights = snapshot?.days.compactMap(\.night) ?? []
+        Task { await HealthSleep.shared.send(nights) }
     }
 
     /// Not on screen any more (Control Center, app switcher, locking): live ends now.
@@ -492,6 +501,7 @@ final class AppModel {
     /// Opportunistic background refresh (BGAppRefreshTask): one quick sync.
     func backgroundSync() async {
         guard mode == .ring, accessories.isRegistered else { return }
+        await HealthSleep.shared.send(snapshot?.days.compactMap(\.night) ?? [])
         if connection.isRunning {
             if connection.isConnected,
                RingService.lastSync.map({ Date.now.timeIntervalSince($0) > 300 }) ?? true {

@@ -1,6 +1,7 @@
 import Foundation
 import HealthKit
 import Observation
+import UIKit
 
 /// Sends each night to the Health app: time in bed, asleep and awake.
 ///
@@ -8,6 +9,10 @@ import Observation
 /// estimate of deep sleep is too rough to store as a health record; the asleep total
 /// is what Health adds up. A night Nora later revises replaces its earlier version,
 /// so nothing is counted twice.
+///
+/// Health is closed while the iPhone is locked: a night can still be added, but not
+/// replaced. A night first seen then is added and marked, and everything else waits for
+/// the next chance: the unlock itself, Nora opening, or a later sync.
 @Observable
 final class HealthSleep {
     static let shared = HealthSleep()
@@ -25,14 +30,26 @@ final class HealthSleep {
     /// Night id → fingerprint of what was last written for it.
     private static let writtenKey = "health.sleepWritten"
     private static let keptNights = 90
+    /// Prefix of a night added while locked, so it is written again properly later.
+    private static let lockedMark = "locked|"
 
     private var sending = false
     private var queued: [SleepNight]?
+    /// The last nights offered, for another try once the iPhone is unlocked.
+    private var latest: [SleepNight] = []
 
     static var isAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
 
     private init() {
         if isEnabled { status = .waiting }
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                let health = HealthSleep.shared
+                Task { await health.send(health.latest) }
+            }
+        }
     }
 
     var caption: String {
@@ -76,9 +93,11 @@ final class HealthSleep {
         status = .off
     }
 
-    /// Sends nights that are new or changed. Called after every sync.
+    /// Sends nights that are new or changed. Called after every sync, when Nora opens and
+    /// when the iPhone is unlocked; does nothing when Health is up to date.
     func send(_ nights: [SleepNight]) async {
-        guard isEnabled, Self.isAvailable else { return }
+        guard isEnabled, Self.isAvailable, !nights.isEmpty else { return }
+        latest = nights
         guard !sending else {
             queued = nights
             return
@@ -101,29 +120,46 @@ final class HealthSleep {
         var written = UserDefaults.standard.dictionary(forKey: Self.writtenKey) as? [String: String] ?? [:]
         let entries = nights.compactMap(HealthSleepEntry.init).sorted { $0.start < $1.start }
         let pending = entries.filter { written[$0.id] != $0.fingerprint }
+        var waiting = 0
         for entry in pending {
             guard isEnabled else { return }
-            status = .sending
+            let before = written[entry.id]
+            var locked = !UIApplication.shared.isProtectedDataAvailable
             do {
-                try await HealthSleepWriter.replace(entry)
+                if !locked {
+                    status = .sending
+                    do {
+                        try await HealthSleepWriter.replace(entry)
+                    } catch let error as HKError where error.code == .errorDatabaseInaccessible {
+                        locked = true       // locked in the meantime
+                    }
+                }
+                if locked {
+                    guard before == nil else {
+                        if before != Self.lockedMark + entry.fingerprint { waiting += 1 }
+                        continue
+                    }
+                    try await HealthSleepWriter.add(entry)
+                }
             } catch {
-                // Health is locked while the iPhone is: the next sync tries again.
                 RingTrace.record("Health sleep write failed error=\(RingTrace.error(error))")
                 status = .failed("Couldn't send. Nora tries again after the next sync")
                 return
             }
-            written[entry.id] = entry.fingerprint
+            written[entry.id] = (locked ? Self.lockedMark : "") + entry.fingerprint
             let kept = written.sorted { $0.key > $1.key }.prefix(Self.keptNights)
             written = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
             UserDefaults.standard.set(written, forKey: Self.writtenKey)
         }
         guard isEnabled else { return }
-        if let latest = entries.last {
+        if waiting > 0 {
+            status = .waiting
+        } else if let latest = entries.last {
             status = .sent(asleep: latest.asleep, wake: latest.end)
         } else {
             status = .waiting
         }
-        if !pending.isEmpty { RingTrace.record("Health sleep nights sent=\(pending.count)") }
+        if !pending.isEmpty { RingTrace.record("Health sleep nights pending=\(pending.count) waiting for unlock=\(waiting)") }
     }
 
     private func setEnabled(_ on: Bool) {
@@ -202,7 +238,14 @@ nonisolated enum HealthSleepWriter {
         } catch let error as HKError where error.code == .errorNoData {
             // Nothing of ours there yet.
         }
+        try await add(entry)
+    }
 
+    /// Writes the night. Works while the iPhone is locked too: Health keeps it aside and
+    /// takes it in at the next unlock.
+    static func add(_ entry: HealthSleepEntry) async throws {
+        let store = HKHealthStore()
+        let type = HKCategoryType(.sleepAnalysis)
         let metadata: [String: Any] = [HKMetadataKeyTimeZone: TimeZone.current.identifier]
         func sample(_ value: HKCategoryValueSleepAnalysis, _ start: Date, _ end: Date) -> HKCategorySample {
             HKCategorySample(type: type, value: value.rawValue, start: start, end: end, metadata: metadata)
